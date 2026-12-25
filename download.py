@@ -2,7 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import fcntl
+from functools import partial
 import http.client
 import json
 import os
@@ -18,6 +18,7 @@ import urllib.request
 
 
 MIB = 1024 * 1024
+DEFAULT_WORKERS = 12
 MAX_ATTEMPTS = 8
 API_URL = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity", "Connection": "close"}
@@ -187,7 +188,7 @@ def seed_parts(source, parts):
     print(f"    已导入旧断点: {available / MIB:.1f}MB", flush=True)
 
 
-def download_file(url, out_path, size, *, workers=4, chunk_size=8 * MIB, **options):
+def download_file(url, out_path, size, *, workers=DEFAULT_WORKERS, chunk_size=8 * MIB, **options):
     """Return success only after validated ranges are atomically assembled."""
     out_path = Path(out_path)
     stop = threading.Event()
@@ -284,12 +285,15 @@ def fetch_details(ids):
             time.sleep(2 * attempt)
 
 
-def run(args):
+def run(args, deployment=None):
     ids = list(dict.fromkeys(x.strip() for x in args.ids.split(",") if x.strip()))
     if not ids or any(not wid.isdecimal() for wid in ids):
         raise ValueError("请输入逗号分隔的工坊数字 ID")
     details = fetch_details(ids)
     failed, skipped, completed = [], [], []
+    prefix = args.query.strip()
+    if deployment and not prefix:
+        prefix = details.get(ids[0], {}).get("title", ids[0])
     print(f"准备下载 {len(ids)} 个项目：", flush=True)
     for wid in ids:
         detail = details.get(wid)
@@ -299,22 +303,35 @@ def run(args):
             continue
         title = detail.get("title", wid)
         filename = detail.get("filename", "")
-        name = out_name(args.query.strip() or title, wid, filename)
+        name = out_name(prefix or title, wid, filename)
         if Path(name).suffix != ".vpk":
             print(f"  [跳过非 VPK] {title} — {filename}", flush=True)
-            skipped.append(wid)
+            if deployment and wid == ids[0]:
+                failed.append(wid)
+            else:
+                skipped.append(wid)
             continue
         url = detail.get("file_url", "")
         size = int(detail.get("file_size", 0))
         if not url or size < 1024:
+            if deployment and wid == ids[0]:
+                print(f"  [失败] {title} — 主图缺少有效 VPK", flush=True)
+                failed.append(wid)
+                continue
             print(f"  [跳过空壳] {title} — 无链接或文件过小 ({size}B)", flush=True)
             skipped.append(wid)
             continue
         print(f"  [{title}] → {name} ({size / MIB:.1f}MB)", flush=True)
-        if not download_file(url, args.output_dir / name, size, workers=args.workers,
-                             chunk_size=args.chunk_size * MIB, timeout=args.timeout,
-                             min_speed=args.min_speed * 1024, slow_seconds=args.slow_seconds,
-                             max_attempts=args.max_attempts):
+        download = partial(
+            download_file, url, size=size, workers=args.workers, chunk_size=args.chunk_size * MIB,
+            timeout=args.timeout, min_speed=args.min_speed * 1024, slow_seconds=args.slow_seconds,
+            max_attempts=args.max_attempts,
+        )
+        if deployment:
+            ok = deployment.prepare(name, wid, detail, download)
+        else:
+            ok = download(args.output_dir / name)
+        if not ok:
             failed.append(wid)
         else:
             completed.append(name)
@@ -322,8 +339,14 @@ def run(args):
     # A PNG-only selection or empty shell is not a successful map download.
     if not completed and not failed:
         failed.append("未得到可部署的 VPK")
-    return {"state": "failed" if failed else "completed", "failed": failed,
-            "skipped": skipped, "files": sorted(completed), "output_dir": str(args.output_dir)}
+    result = {
+        "state": "failed" if failed else "completed", "failed": failed, "skipped": skipped,
+        "files": sorted(completed), "output_dir": str(args.output_dir),
+    }
+    if deployment and not failed:
+        result.update(deployment.publish())
+        result["output_dir"] = result["local_dir"]
+    return result
 
 
 def parse_args(argv=None):
@@ -331,29 +354,50 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ids", help="工坊 ID，以逗号分隔")
     parser.add_argument("query", nargs="?", default="", help="统一文件名前缀")
-    parser.add_argument("--workers", type=int, default=4, help="单文件最大并发连接数 (默认 4；文件之间串行)")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="单文件最大并发连接数 (默认 12)")
+    parser.add_argument("--deploy", action="store_true", help="本地下载并按配置校验和安装 VPK")
+    parser.add_argument("--restart", action="store_true", help="双端安装有变化时重启并验证 L4D2 进程")
+    parser.add_argument("--config", type=Path, default=base.parent / "l4d2_config.json")
+    parser.add_argument("--mode", choices=["local_only", "both"], help="覆盖本次部署范围")
     parser.add_argument("--chunk-size", type=int, default=8, help="每段 MB (默认 8；续传时保持一致)")
     parser.add_argument("--timeout", type=float, default=15, help="连接及读取超时秒数")
     parser.add_argument("--min-speed", type=float, default=512, help="单连接最低 KB/s，0 禁用低速重连")
     parser.add_argument("--slow-seconds", type=float, default=20, help="持续低速检测窗口秒数")
     parser.add_argument("--max-attempts", type=int, default=MAX_ATTEMPTS, help="每段最多尝试次数")
     parser.add_argument("--output-dir", type=Path, default=base / "vpk")
-    parser.add_argument("--background", action="store_true", help="脱离 SSH 会话运行，立即返回 PID")
+    parser.add_argument("--background", action="store_true", help="后台运行，立即返回 PID")
     parser.add_argument("--log-file", type=Path, default=base / "download.log")
     parser.add_argument("--status-file", type=Path, default=base / "status.json")
     args = parser.parse_args(argv)
     if not 1 <= args.workers <= 32 or min(args.chunk_size, args.timeout, args.slow_seconds, args.max_attempts) <= 0 or args.min_speed < 0:
         parser.error("workers 范围为 1..32；大小、超时、窗口、次数必须为正；min-speed 不能为负")
-    for field in ("output_dir", "log_file", "status_file"):
+    if (args.mode or args.restart) and not args.deploy:
+        parser.error("--mode 和 --restart 需要配合 --deploy")
+    for field in ("output_dir", "log_file", "status_file", "config"):
         setattr(args, field, getattr(args, field).resolve())
     return args
+
+
+def lock_file(stream):
+    """Hold an exclusive lock until the open file is closed."""
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+        stream.seek(0)
+        try:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        except PermissionError as exc:
+            raise BlockingIOError("目录已锁定") from exc
+    else:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def main(argv=None):
     args = parse_args(argv)
     if args.background:
         args.log_file.parent.mkdir(parents=True, exist_ok=True)
-        command = [sys.executable, "-u", str(Path(__file__).resolve()),
+        command = [sys.executable, "-X", "utf8", "-u", str(Path(__file__).resolve()),
                    *[arg for arg in (sys.argv[1:] if argv is None else argv) if arg != "--background"]]
         with args.log_file.open("ab", buffering=0) as log:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
@@ -377,20 +421,27 @@ def main(argv=None):
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with (args.output_dir / ".download.lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(lock)
         except BlockingIOError:
             print("[失败] 此目录已有下载任务；请查询日志/状态，避免重复启动", file=sys.stderr)
             return 1
         status = {"state": "running", "pid": os.getpid(), "ids": args.ids, "started_at": time.time()}
         write_json(args.status_file, status)
+        deployment = None
         try:
-            status.update(run(args))
+            if args.deploy:
+                from vpk_sync import Deployment
+                deployment = Deployment(args, lock_file)
+            status.update(run(args, deployment))
         except (Exception, KeyboardInterrupt) as exc:
             status.update(state="failed", error=str(exc) or type(exc).__name__)
             print(f"[失败] {status['error']}", flush=True)
+        finally:
+            if deployment:
+                deployment.close()
         status["finished_at"] = time.time()
         write_json(args.status_file, status)
-        print(f"下载状态: {status['state']}；文件位于 {args.output_dir}", flush=True)
+        print(f"任务状态: {status['state']}；文件位于 {status.get('output_dir', args.output_dir)}", flush=True)
         return 0 if status["state"] == "completed" else 1
 
 
